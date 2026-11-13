@@ -16,11 +16,12 @@ agentry <uuid>         # render a specific session, by id or any unambiguous pre
 agentry view [<uuid>]  # render; with no id, the most recent session
 agentry list           # explicit form of the bare listing (see Listing sessions)
 agentry cost           # what the sessions cost, by day, week, month, model, or session
+agentry ask "…"        # where in a session a described thing happened (see Asking questions of turns)
 ```
 
 With no argument, `agentry` **lists** this directory's sessions and those of every project nested under it — the default front door, identical to `agentry list`, so the bare command answers "which sessions do I have?" and the list flags (see Listing sessions) apply to it directly (`agentry --since today`). With an argument, `agentry` renders that session instead; the session id may be given **in full or as any unambiguous prefix** (`agentry 4a7c19f`), the rule `git` applies to object names; content search is on the roadmap. To render the **most recent** session without naming its id, use `agentry view` (no argument) — the most recent session by modification time, which may include one still in progress.
 
-`agentry` is organized as verbs. The first token is treated as a verb when it names one (`view`, `search`, `list`, `cost`, `config`, `schema`), otherwise as a session id — unambiguous because ids are hex (`0-9a-f`, hyphens) and verbs are English words, so they never collide. Rendering has an explicit verb, `view`: `agentry <uuid>` and `agentry view <uuid>` render identically, and `agentry view` with no id renders the most recent session — the no-argument render path the bare command used to be. `view` owns the render flags' own help page and is discoverable in `agentry --help`.
+`agentry` is organized as verbs. The first token is treated as a verb when it names one (`view`, `search`, `ask`, `list`, `cost`, `config`, `schema`), otherwise as a session id — unambiguous because ids are hex (`0-9a-f`, hyphens) and verbs are English words, so they never collide. Rendering has an explicit verb, `view`: `agentry <uuid>` and `agentry view <uuid>` render identically, and `agentry view` with no id renders the most recent session — the no-argument render path the bare command used to be. `view` owns the render flags' own help page and is discoverable in `agentry --help`.
 
 `agentry` resolves logs from the current directory: it maps `$PWD` to the Claude project folder under the **projects root**, which is `~/.claude/projects/` unless `CLAUDE_CONFIG_DIR` names another config home, in which case it is that directory's `projects/`. Claude Code reads the same variable to decide where to write, so agentry reading it is what keeps the two pointed at one directory; a machine that sets it otherwise has every session invisible to agentry, reported as having no project rather than as a path agentry did not look in. The variable holds **one absolute directory**, never a list, and an empty value counts as unset — both rules taken from Claude Code's own binary rather than from agentry's convenience, so a value Claude Code rejects is a value agentry must not honor either. Running from a different directory targets a different project — this is intentional. Both paths resolve in the same scope: the current directory's project **and every project nested under it**, plus, at the top folder of a git working tree, every other worktree of that repository (see Listing sessions). The **listing** covers that scope, so standing in a repo lists the repo's own sessions and its worktrees' in one call; the **render** path resolves a session id within it, so an id read off a listing opens from where it was read rather than only from the directory the session ran in. `agentry view` with no id follows suit, picking the most recent session in the scope rather than in the current directory alone. It still orders by file modification time where a listing orders by last-entry timestamp, so the two can name different sessions; widening the scope does not change that, and neither reading is wrong — a file touched after its last recorded turn is genuinely the most recently written. Only the listing takes scope flags (`--project`, `--all-projects`, see Listing sessions), and **an id needs none because it resolves across every project** — see the resolution order below. A listing that can show a session and a render that cannot open it would be two scopes wearing one id: the listing's row ends in the handle every other verb takes, so the handle has to work wherever the row came from. If the directory has no matching project, or the named session does not exist, `agentry` writes an error to stderr and exits with a distinct non-zero code.
 
@@ -62,6 +63,16 @@ agentry view 4a7c19f --turn 19 --level full
 ```
 
 The hit's turn number is what the second command takes, which is why a hit carries the main thread's turn even when the passage sits inside a delegated run. **The second step must be able to show every hit the first one reported**, which is why a render of an explicitly selected turn prints result bodies whole rather than capped: the cap keeps a whole-session render scannable, and a caller who named one turn has already narrowed. A flow whose first step reports a passage its second step cannot display would leave the caller worse off than not searching — told the text exists and given no way to reach it. That holds for every part a hit can sit in — a prompt, a reply, a thought, a delegated instruction, a call's argument text, or a result body.
+
+**Did that happen, and where?** The question a caller has when they can describe what happened but not quote it — a correction, a commit nobody asked for.
+
+```
+agentry ask session "the user corrected the assistant" --since 30d   # yes or no per session, and where
+agentry view 4a7c19f --turn 9-16                                     # read the span it was found in
+agentry ask "the user corrected the assistant" 4a7c19f               # or: every turn of that session it holds for
+```
+
+Each row is a session and its answer; a yes carries the span of turns it was found in, which is the address `view --turn` takes, and the run ends by printing both next commands with the ids filled in. The caller picks the second for a pattern spread over several turns, which no single turn holds, and the third for a question about one turn. Asked while reading a session, the flow starts at the third command with no id.
 
 **What did that turn actually do, in a form I can query?** The question an agent has rather than a person, and the reason the machine forms exist.
 
@@ -435,6 +446,48 @@ One hit per matching line rather than per match, because two matches on one line
 
 **`--reply-matches` stays, and answers a different question.** It filters a listing so the caller gets listing rows with every other column beside them; `search session` prints match counts for a pattern read across a session's whole content rather than its replies alone. The two share one pattern compiler, so a pattern typed at either means one thing.
 
+## Asking questions of turns
+
+`agentry ask` puts a question written in plain words to a session's turns and says where the answer is yes. `search` finds text a caller can type; `ask` finds what a caller can only describe — a correction, a commit nobody asked for, the same failed fix tried twice. The answers come from TypeSafe's Jev, a model that returns typed answers with probabilities rather than generated text, so `ask` is **the one verb that sends session content off the machine**.
+
+```
+agentry ask "the user corrected the assistant"                        where in this session — the commonest, so the bare form
+agentry ask "the user corrected the assistant" <session-id>           where in that session
+agentry ask session "the user corrected the assistant" --since 30d    which sessions, yes or no for each
+agentry ask turn "the user corrected the assistant" --since 30d       every matching turn, across sessions
+agentry ask "what was the assistant mainly doing" --choices edit,investigate,answer
+agentry ask session "the session drifted from its first request" --whole
+agentry ask turn "the user corrected the assistant" --all-projects --dry-run
+```
+
+**The shape is `search`'s, for `search`'s reasons.** The bare form asks the session `view` would render, because the commonest question is about the session in front of the caller; an id names another. `turn` and `session` — and their plurals — are nouns ranging over the sessions the listing's filters select, registered from the same table `search` uses and not capped, and `--` makes a following noun the question's text. The single-session case is the bare form rather than `ask turn`, so each noun means the same thing on both verbs. `--from` beside an id is a usage error, as it is on `search`.
+
+**A question is plain text, and a run asks one.** It may be phrased as a question or a statement: agentry sends it inside a fixed frame asking whether it is true of the turns shown, so a caller never names a part of a turn or a type the provider uses. The answer is yes or no; `--choices a,b,…` picks one of several and `--scale a,b,…` rates on ordered levels, and the two together are a usage error. There are no saved questions and no questions file. A file is a format to learn before the first question can be asked, and what a store of saved questions would buy — the same wording again — is what shell history and an alias already give. Several questions are several runs.
+
+**A turn is sent as what was said and done**: its prompt, its reply, and each call's name, identity and argument summary — the one-line form a rendered tool line shows — together with the exchange before it (`--context N`, default 1, on the bare form and `ask turn`; a window already holds the turns before, so `ask session` has no such flag). The exchange before is included because the commonest question, whether the user corrected the assistant, is about how a prompt answered the reply ahead of it, and a turn alone would be answered from nothing. Calls are included because prose alone cannot show what ran. **The assistant's reasoning is not sent**: it is the most private part of a turn, and the questions this verb is for turn on what was said and done rather than on what the assistant thought. `--state prose` drops the calls; `--state all` adds the reasoning, each call's result body and delegated streams — file contents and command output among them — and its help says so.
+
+**`ask session` answers yes or no for each session, from windows of consecutive turns.** A window is eight turns and the next begins four turns later, so any run of up to five consecutive turns sits whole inside one window: a question about a single turn and a pattern spread across several are answered by the same command. Sending a whole session instead fails twice over — a long session exceeds the provider's request ceiling, and a longer input holds more that is unrelated to the question, which the provider warns lowers accuracy. Windows within a session are asked in order and **stop at the first yes**, one finding being enough to settle the question; sessions are asked in parallel. `--all-windows` asks every window, `--window N` sets the size (moving `N/2`), and `--whole` sends each session as one request, for a question no window can hold, such as whether a session drifted from its first request. The three are `ask session`'s alone, and each is a usage error on another form, naming the form it belongs to, rather than a flag silently ignored. Nothing guesses whether a question is about one turn or several: the guess would be another model call whose mistakes the caller cannot see, and a wrong one would arrive as a silent no.
+
+**Every selected session gets a row, yes or no**, the yes carrying its probability and the span it was found in (`turns 9–16`), which is the address `view --turn` takes. The run ends by naming two next commands with the ids filled in, both because only the caller knows which kind of question they asked: `ask turn` narrowed to the yes sessions with `--session`, to find every matching turn — the bare form with that id where only one session said yes — and `agentry view <id> --turn N-M`, to read a pattern no single turn holds.
+
+**The bare form and `ask turn` print the turns whose answer is likely yes**, most likely first, and close on a line naming how many turns were asked (`3 of 31 turns`), so the turns left out are counted rather than hidden. `--min P` moves the cut from 0.5; `--all` prints every turn with its probability. A run in which nothing is likely yes says so in one line at a terminal and prints nothing through a pipe, exiting zero either way.
+
+**A returned number ranks; it is not a frequency.** Sort and cut by it; do not read a count of rows above a cut as an estimate of how often the thing happened. The help says so in one sentence.
+
+**A row is the `search` row with an answer column**, the time, count, label, id and title drawn in the same columns and colors, so a reader moving between `search turn` and `ask turn` learns one row. A yes-or-no answer prints its probability, a choice the chosen option and its probability, a scale the level and its probability.
+
+**A request over the provider's size ceiling is refused, never trimmed or split.** Its row says `refused: over size` with the turn or span, the run goes on, and it exits 1 listing every refusal at its end, because a refusal scrolled past reads as a no. Trimming would delete the part of a turn the question may be about with nothing saying so; the message names a smaller `--window` as the remedy. **A compaction boundary is never asked** — it is a summary standing in for turns rather than a turn anybody took — and a turn or window whose context reaches back across one is marked `crosses compaction` in every format, since the history it is read against is a placeholder there.
+
+**The model is pinned**: `--provider-model`, default `jev-1.14.0`, rather than the provider's moving `jev-latest` alias, so an answer a caller has tuned a `--min` against does not shift under them when the alias moves.
+
+**The credential comes from `TYPESAFE_API_KEY` alone**, never a flag, since a flag reaches the process table and the shell's history. Unset or rejected, the run stops before any session is read, names the variable, and exits 78 (`EX_CONFIG`); the key appears in no output, error or record. Requests run `--jobs` at a time, default 4: the provider sets rate limits per organization and publishes none, so the client bounds its concurrency and backs off when told it is busy rather than sizing a budget from figures it cannot read. A busy response is retried with jittered backoff up to five attempts, after which the run prints what finished and exits 75 (`EX_TEMPFAIL`); an unreachable provider exits 69 (`EX_UNAVAILABLE`).
+
+**`--dry-run` prints what a run would ask and its estimated cost, and sends nothing.** There is no confirmation prompt and no spend threshold: a run sends when it is asked to. The estimate carries the `~` every computed figure carries, and for `ask session` it is a ceiling, since where each session will stop cannot be known ahead.
+
+**Answers are cached** under `$XDG_CACHE_HOME/agentry/ask/`, keyed by the exact request and the model, so any change to the turns, the window, the context, the state, the question or the model gets a fresh answer, while re-running with another `--min` or `--all` costs nothing. `--no-cache` asks again. Each run appends one line of counts — what was selected, asked, cached, refused and retried, and the input tokens — to `$XDG_STATE_HOME/agentry/ask-runs.jsonl`, never a question, a turn or an answer.
+
+`--format json` emits one array and `--format jsonl` one `answer` record per turn, window or session under the standard envelope, its `sessionId` naming the session and its payload carrying the `turns` it covers as `[first, last]`, the `question`, the `answer`, and `refused` or `crossesCompaction` where they apply. A choice or scale answer carries every option's probability as well as the chosen one, so a consumer can cut on an option rather than on the top pick. `agentry schema answer` describes the record.
+
 ## Rolling up cost
 
 `agentry cost` prices the tokens itself and adds the dollars up over a window: what today cost, what this month cost, what one model cost, what each session cost. It answers what the per-session dollar figure cannot. Claude Code's own record covers only a minority of sessions — it has only written one since 2.1.241 — and it is a single number per session, so it can be neither extended to the sessions it has no record for, nor split across the days a session spanned.
@@ -670,6 +723,12 @@ The file is **not** kept under `CLAUDE_CONFIG_DIR`. That variable says where Cla
 | `cost.by` | `--by` | `total` |
 | `cost.chart` | `--chart` | `auto` |
 | `cost.level` | `--level` on `cost` | `standard` |
+| `ask.state` | `--state` | `calls` |
+| `ask.context` | `--context` | `1` |
+| `ask.window` | `--window` | `8` |
+| `ask.min` | `--min` | `0.5` |
+| `ask.jobs` | `--jobs` | `4` |
+| `ask.provider-model` | `--provider-model` | `jev-1.14.0` |
 
 Each value is the string its flag accepts, and a key that names a value its flag would reject is an error rather than a silently dropped line (see Errors below). `list.limit` additionally takes a JSON number — `25` and `"25"` both mean the count and `"all"` means no cap, the same two forms `--limit` itself takes. The bare command reads `view`'s section when it renders a session and `list`'s when it lists, which is the rule its flags already follow.
 
@@ -689,9 +748,9 @@ One key is missing from what it writes. `from`'s default is two entrypoints at o
 
 `agentry completion <bash|zsh|fish|powershell>` prints a completion script for that shell — the standard generator, so the setup is the one users already know (`source <(agentry completion zsh)`, or drop the script in the shell's completion directory). Beyond the verbs and flag names every completion script offers, agentry completes the two arguments worth completing:
 
-- **enum flag values** — `--format` (`json`, `jsonl`, `text`), `--level` (`minimal`, `standard`, `detailed`, `full`), `--from` (`cli`, `app`, `sdk`, `all`), `--by` (`total`, `day`, `week`, `month`, `model`, `session`) and `--effort` (`low`, `medium`, `high`, `xhigh`, `max`) complete to their allowed values, not to filenames. `--effort` is the one whose candidates are suggestions rather than the accepted set: the filter takes any value, because Claude Code can add a level without notice and an unknown one should return no sessions rather than an error.
+- **enum flag values** — `--format` (`json`, `jsonl`, `text`), `--level` (`minimal`, `standard`, `detailed`, `full`), `--from` (`cli`, `app`, `sdk`, `all`), `--by` (`total`, `day`, `week`, `month`, `model`, `session`), `--state` (`prose`, `calls`, `all`) and `--effort` (`low`, `medium`, `high`, `xhigh`, `max`) complete to their allowed values, not to filenames. `--effort` is the one whose candidates are suggestions rather than the accepted set: the filter takes any value, because Claude Code can add a level without notice and an unknown one should return no sessions rather than an error.
 - **shape names** — `agentry schema`'s argument completes to the verbs that write machine-readable output and to every record type by name, built from the shapes themselves so a new record is completable the moment it is declared.
-- **session ids** — the render path's positional argument, and `search`'s second one, complete to the session ids in scope, each annotated with its title (the same list `agentry list` shows), so the full UUID is a Tab, not a paste. `search`'s first argument completes to nothing at all: it is the caller's pattern, and offering session ids there would put a uuid where a pattern goes. Completion covers the same subtree the listing and the render path do, so every id it offers renders and every id that renders is offered; it never falls back to filename completion.
+- **session ids** — the render path's positional argument, and the second one of `search` and `ask`, complete to the session ids in scope, each annotated with its title (the same list `agentry list` shows), so the full UUID is a Tab, not a paste. The first argument of `search` and `ask` completes to nothing at all: it is the caller's pattern or question, and offering session ids there would put a uuid where the caller's own words go. Completion covers the same subtree the listing and the render path do, so every id it offers renders and every id that renders is offered; it never falls back to filename completion.
 
 Completion is computed live on each Tab (a session id reflects the sessions present at that moment), so a new session is completable as soon as it exists.
 
