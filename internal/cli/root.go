@@ -84,10 +84,11 @@ func newRootCmd(version string, settings *config.Settings) *cobra.Command {
 		root:   root,
 		view:   newViewCmd(&noColor),
 		search: newSearchCmd(&noColor),
+		ask:    newAskCmd(&noColor),
 		list:   newListCmd(&noColor),
 		cost:   newCostCmd(&noColor),
 	}
-	root.AddCommand(tree.view, tree.search, tree.list, tree.cost, newSchemaCmd())
+	root.AddCommand(tree.view, tree.search, tree.ask, tree.list, tree.cost, newSchemaCmd())
 	// Read before applying, since applying overwrites the very values `agentry
 	// config` reports as the built-in ones.
 	defaults := builtinDefaults(tree)

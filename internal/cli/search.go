@@ -280,39 +280,12 @@ func searchOne(cmd *cobra.Command, spec searchArgs, re *regexp.Regexp, from, for
 // means one thing on a listing and another here would be one flag with two
 // behaviors.
 func searchSessions(cmd *cobra.Command, noun string, re *regexp.Regexp, format string, noColor *bool) error {
-	from, err := parseFrom(cmd)
+	sel, err := selectSessions(cmd)
 	if err != nil {
 		return err
 	}
-	sinceT, untilT, err := parseWindow(cmd)
-	if err != nil {
-		return err
-	}
-	limit, err := parseLimit(cmd)
-	if err != nil {
-		return err
-	}
-	filters, run, changed, err := parseFilters(cmd)
-	if err != nil {
-		return err
-	}
-	paths, err := sessionPaths(cmd)
-	if err != nil {
-		return err
-	}
-	sums := parse.SummarizeAll(paths)
-	selected, _ := list.Select(list.Filter(list.FilterByFrom(sums, from), filters, run, changed), sinceT, untilT, limit)
-
-	// A summary carries no path — a listing row is named by its id — so the
-	// scope's own paths are the way back to the file each selected session came
-	// from.
-	byID := make(map[string]string, len(paths))
-	for _, p := range paths {
-		byID[strings.TrimSuffix(filepath.Base(p), ".jsonl")] = p
-	}
-	labels, labelKeepsTail := list.RowLabels(selected, scopeWorktrees(cmd))
-
-	groups := searchEach(selected, byID, labels, re)
+	labelKeepsTail := sel.labelKeepsTail
+	groups := searchEach(sel.sessions, sel.paths, sel.labels, re)
 
 	if noun == "session" {
 		matches := make([]search.Match, 0, len(groups))
@@ -345,6 +318,50 @@ func searchSessions(cmd *cobra.Command, noun string, re *regexp.Regexp, format s
 		return &exitError{code: 1, err: err}
 	}
 	return nil
+}
+
+// selection is the sessions the listing's selectors chose, with what a row needs
+// to name each and the file each came from.
+type selection struct {
+	sessions []model.Summary
+	// paths maps an id back to its log: a summary carries no path, a listing row
+	// being named by its id.
+	paths          map[string]string
+	labels         map[string]string
+	labelKeepsTail bool
+}
+
+// selectSessions runs the listing's selection on the command's own flags, for
+// the verbs that range over the sessions it picks — `search` and `ask`.
+func selectSessions(cmd *cobra.Command) (selection, error) {
+	from, err := parseFrom(cmd)
+	if err != nil {
+		return selection{}, err
+	}
+	sinceT, untilT, err := parseWindow(cmd)
+	if err != nil {
+		return selection{}, err
+	}
+	limit, err := parseLimit(cmd)
+	if err != nil {
+		return selection{}, err
+	}
+	filters, run, changed, err := parseFilters(cmd)
+	if err != nil {
+		return selection{}, err
+	}
+	paths, err := sessionPaths(cmd)
+	if err != nil {
+		return selection{}, err
+	}
+	sums := parse.SummarizeAll(paths)
+	selected, _ := list.Select(list.Filter(list.FilterByFrom(sums, from), filters, run, changed), sinceT, untilT, limit)
+	byID := make(map[string]string, len(paths))
+	for _, p := range paths {
+		byID[strings.TrimSuffix(filepath.Base(p), ".jsonl")] = p
+	}
+	labels, keepTail := list.RowLabels(selected, scopeWorktrees(cmd))
+	return selection{sessions: selected, paths: byID, labels: labels, labelKeepsTail: keepTail}, nil
 }
 
 // searchEach searches every selected session, in parallel and in the order the

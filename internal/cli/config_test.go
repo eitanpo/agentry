@@ -270,6 +270,8 @@ func TestConfigSettingsNameRealFlags(t *testing.T) {
 			tree.view = c
 		case "search":
 			tree.search = c
+		case "ask":
+			tree.ask = c
 		case "list":
 			tree.list = c
 		case "cost":
@@ -283,7 +285,7 @@ func TestConfigSettingsNameRealFlags(t *testing.T) {
 	for _, v := range []struct {
 		name string
 		cmd  *cobra.Command
-	}{{"view", tree.view}, {"search", tree.search}, {"list", tree.list}, {"cost", tree.cost}} {
+	}{{"view", tree.view}, {"search", tree.search}, {"ask", tree.ask}, {"list", tree.list}, {"cost", tree.cost}} {
 		if v.cmd == nil {
 			t.Fatalf("verb %q is missing from this test's tree — add a case for it above", v.name)
 		}

@@ -45,6 +45,25 @@ const (
 	OverheadTokens = 292
 )
 
+// CeilingTokens is the largest request the provider was seen to accept on its
+// smaller budget, which reads the state together with the longest question.
+// The provider is what refuses; this only lets --dry-run say which requests
+// would likely be refused.
+const CeilingTokens = 30_288
+
+// Record is one answer as the machine forms write it: which session and turns
+// it covers, the question, and the answer — or why there is none. A choice or
+// scale answer carries every option's probability, so a consumer can cut on an
+// option rather than on the top pick.
+type Record struct {
+	Session           string  `json:"session"`
+	Turns             [2]int  `json:"turns"`
+	Question          string  `json:"question"`
+	Answer            *Answer `json:"answer,omitempty"`
+	Refused           string  `json:"refused,omitempty"`
+	CrossesCompaction bool    `json:"crossesCompaction,omitempty"`
+}
+
 // Kind is the type of answer a question asks for.
 type Kind string
 

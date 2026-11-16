@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/eitanpo/agentry/internal/ask"
 	"github.com/eitanpo/agentry/internal/cost"
 	"github.com/eitanpo/agentry/internal/jsonl"
 	"github.com/eitanpo/agentry/internal/list"
@@ -50,6 +51,10 @@ func newSchemaCmd() *cobra.Command {
 func allShapes() []schema.Shape {
 	var out []schema.Shape
 	out = append(out, render.Shapes()...)
+	out = append(out,
+		schema.Document("ask", "agentry ask --format json", []ask.Record{}),
+		schema.Record("ask", "answer", ask.Record{}),
+	)
 	out = append(out, list.Shapes()...)
 	out = append(out, cost.Shapes()...)
 	out = append(out,

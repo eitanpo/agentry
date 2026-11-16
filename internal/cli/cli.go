@@ -45,7 +45,7 @@ var levels = map[string]render.Channels{
 
 // Candidate sets for nearest(): valid verbs, --level values, --include channels.
 var (
-	verbNames    = []string{"view", "search", "list", "cost", "config", "schema"}
+	verbNames    = []string{"view", "search", "ask", "list", "cost", "config", "schema"}
 	levelNames   = []string{"minimal", "standard", "detailed", "full"}
 	includeNames = []string{"prompts", "tools", "files", "model", "cost", "outputs", "last-reply", "all"}
 	formatNames  = []string{"json", "jsonl", "text"}

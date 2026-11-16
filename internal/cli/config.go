@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/eitanpo/agentry/internal/ask"
 	"github.com/eitanpo/agentry/internal/config"
 	"github.com/eitanpo/agentry/internal/cost"
 	"github.com/eitanpo/agentry/internal/entrypoint"
@@ -80,6 +81,12 @@ var configSettings = []configSetting{
 	{section: "cost", key: "by", values: cost.Axes},
 	{section: "cost", key: "chart", values: cost.Charts},
 	{section: "cost", key: "level", values: costLevelNames},
+	{section: "ask", key: "state", values: ask.Tiers},
+	{section: "ask", key: "context", takes: "N", check: intCheck(askContextValue)},
+	{section: "ask", key: "window", takes: "N", check: intCheck(askWindowValue)},
+	{section: "ask", key: "min", takes: "P", check: probabilityCheck},
+	{section: "ask", key: "jobs", takes: "N", check: intCheck(askJobsValue)},
+	{section: "ask", key: "provider-model", takes: "ID", check: nonEmptyCheck},
 }
 
 // configSections are the section names the file may carry, derived from the
@@ -234,14 +241,16 @@ func configTargets(section string, tree verbs) []*cobra.Command {
 		return []*cobra.Command{tree.root, tree.list}
 	case "cost":
 		return []*cobra.Command{tree.cost}
+	case "ask":
+		return []*cobra.Command{tree.ask}
 	}
-	return []*cobra.Command{tree.root, tree.view, tree.search, tree.list, tree.cost}
+	return []*cobra.Command{tree.root, tree.view, tree.search, tree.ask, tree.list, tree.cost}
 }
 
 // verbs is the assembled command tree, held together so the config layer can
 // reach each verb's flag set by name rather than by walking and guessing.
 type verbs struct {
-	root, view, search, list, cost *cobra.Command
+	root, view, search, ask, list, cost *cobra.Command
 }
 
 // builtinDefaults records what each setting defaults to with no file, read off
