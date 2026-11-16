@@ -2606,6 +2606,11 @@ func typedCommandLine(content string) (string, bool) {
 // is a user entry Claude Code wrote rather than a prompt anyone typed.
 const compactSummaryPlaceholder = "[context compacted — see session log for full summary]"
 
+// IsCompactionBoundary reports whether a turn's prompt is a compaction boundary
+// rather than something anybody typed. `agentry ask` never asks such a turn, and
+// marks a request whose history reaches back across one.
+func IsCompactionBoundary(prompt string) bool { return prompt == compactSummaryPlaceholder }
+
 // promptText is the text a user entry offers for the prompt tests below, from
 // either shape the log records content in. A plain string is the common case;
 // the software development kit writes the same text as a list of text blocks
