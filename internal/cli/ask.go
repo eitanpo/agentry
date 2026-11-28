@@ -1,19 +1,17 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"runtime"
+	"os/signal"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -36,6 +34,9 @@ import (
 const (
 	exUnavailable = 69 // the provider could not be reached
 	exTempFail    = 75 // the provider stayed busy through every retry
+	// exInterrupted is the shell's code for a process ended by SIGINT, 128+2,
+	// kept although the run now ends itself so a caller's script reads it alike.
+	exInterrupted = 130
 )
 
 // newAskProvider builds the provider a run sends through. Tests replace it with
@@ -46,6 +47,11 @@ var newAskProvider = func(key string) ask.Provider { return ask.NewClient(key) }
 // print: a reader at a terminal is told, and a pipe gets only rows. Tests replace
 // it, having no terminal to offer.
 var stdoutIsTerminal = func() bool { return term.IsTerminal(int(os.Stdout.Fd())) }
+
+// stderrIsTerminal decides whether the progress line draws: it is for a reader
+// watching, and a log file or pipe would only collect its redraws. Tests replace
+// it, having no terminal to offer.
+var stderrIsTerminal = func() bool { return term.IsTerminal(int(os.Stderr.Fd())) }
 
 // askSessionFlags are the flags only `ask session` takes. Each is a usage error
 // on another form, naming the form it belongs to, rather than silently ignored.
@@ -67,8 +73,9 @@ func newAskCmd(noColor *bool) *cobra.Command {
 			"is not a frequency.\n\n" +
 			"This is the one verb that sends session content off the machine: to TypeSafe,\n" +
 			"whose Jev model answers, with the key read from " + ask.KeyVariable + ". A turn\n" +
-			"goes as its prompt, its reply, each tool call's name and one-line argument summary,\n" +
-			"and the exchange before it. The assistant's reasoning is not sent unless you pass\n" +
+			"goes alone, as its prompt, its reply, and each tool call's name and one-line\n" +
+			"argument summary; --context adds the exchanges before it. The assistant's\n" +
+			"reasoning is not sent unless you pass\n" +
 			"--state all, which also sends every tool's output and subagent streams — file\n" +
 			"contents and command output included.",
 		Args:              cobra.RangeArgs(1, 3),
@@ -95,14 +102,14 @@ func newAskCmd(noColor *bool) *cobra.Command {
 	f.String("scale", "", "rate on these ordered levels (comma-separated, lowest first) instead of yes or no")
 	f.String("state", string(ask.Calls), "what each turn sends: prose (prompt and reply), calls (adds each call's name and argument summary), all (adds reasoning, tool output and subagent streams — file contents and command output included)")
 	_ = cmd.RegisterFlagCompletionFunc("state", fixedComp(ask.Tiers))
-	f.Int("context", 1, "exchanges before each turn sent with it; not on ask session, whose windows hold them")
+	f.Int("context", 0, "exchanges before each turn sent with it, for a prompt that needs the reply before it; not on ask session, whose windows hold them")
 	f.Int("window", 8, "ask session: turns per window, each starting N/2 turns after the last")
 	f.Bool("all-windows", false, "ask session: ask every window rather than stopping at the first yes")
 	f.Bool("whole", false, "ask session: send each session as one request, for a question about the run as a whole")
 	f.Float64("min", 0.5, "the probability from which an answer counts as yes")
 	f.Bool("all", false, "print every turn with its answer, not only the likely yes")
 	f.String("provider-model", ask.DefaultModel, "the model that answers, pinned rather than following jev-latest")
-	f.Int("jobs", 4, "requests in flight at once")
+	f.Int("jobs", 4, "requests in flight at once, and sessions held in memory at once")
 	f.Bool("dry-run", false, "print what would be asked and its estimated cost, and send nothing")
 	f.Bool("no-cache", false, "ask again rather than reuse cached answers")
 	return cmd
@@ -255,6 +262,9 @@ func parseAskOptions(cmd *cobra.Command, args []string) (askOptions, error) {
 		return o, usageErr("--min: %v", err)
 	}
 	o.minChanged = flags.Changed("min")
+	if o.form == formSession && flags.Changed("all") {
+		return o, usageErr("--all prints every turn; `agentry ask session` already prints every session")
+	}
 	o.all, _ = flags.GetBool("all")
 	o.model, _ = flags.GetString("provider-model")
 	if strings.TrimSpace(o.model) == "" {
@@ -473,99 +483,27 @@ func summaryMatch(s model.Summary, label string) search.Match {
 }
 
 // unitResult is one unit and what became of it. A unit absent from a session's
-// results was never asked: an earlier window said yes, or the run stopped.
+// results was never asked: an earlier window said yes, or the run stopped. Its
+// unit carries no state, which the engine lets go once a request is answered.
 type unitResult struct {
 	unit    ask.Unit
-	body    []byte
 	resp    *ask.Response
 	refused bool
 	cached  bool
 }
 
-// sessionResult is one session's units, in turn order.
+func fromEngine(r ask.Result) unitResult {
+	return unitResult{unit: r.Unit, resp: r.Resp, refused: r.Refused, cached: r.Cached}
+}
+
+// sessionResult is one session at the end of the run, its results in turn
+// order. reached is false for a session the run stopped before reading.
 type sessionResult struct {
-	target  askTarget
-	units   []ask.Unit
-	results []unitResult
-	loadErr error
-}
-
-// askRun carries what every worker shares: the provider, the cache, the
-// request slots and the counts the run record keeps.
-type askRun struct {
-	opts     askOptions
-	provider ask.Provider
-	cache    *ask.Cache
-	slots    chan struct{}
-	ctx      context.Context
-	cancel   context.CancelFunc
-
-	mu    sync.Mutex
-	fatal error
-
-	asked, cached, refused, retried, tokens atomic.Int64
-}
-
-func (r *askRun) stop(err error) {
-	r.mu.Lock()
-	if r.fatal == nil {
-		r.fatal = err
-	}
-	r.mu.Unlock()
-	r.cancel()
-}
-
-// askUnit answers one unit from the cache or the provider. Any failure but a
-// refusal stops the run: a rejected key, a provider still busy, or one that
-// cannot be reached will not answer the next request either.
-func (r *askRun) askUnit(u ask.Unit) (unitResult, bool) {
-	req := ask.Request{Model: r.opts.model, State: u.State, Question: r.opts.question}
-	body, err := req.Body()
-	if err != nil {
-		r.stop(err)
-		return unitResult{}, false
-	}
-	res := unitResult{unit: u, body: body}
-	key := ask.Key(body, r.opts.model)
-	if r.cache != nil && !r.opts.noCache {
-		if resp, ok := r.cache.Get(key); ok {
-			r.cached.Add(1)
-			res.resp, res.cached = &resp, true
-			return res, true
-		}
-	}
-	select {
-	case r.slots <- struct{}{}:
-	case <-r.ctx.Done():
-		return unitResult{}, false
-	}
-	if r.ctx.Err() != nil {
-		<-r.slots
-		return unitResult{}, false
-	}
-	resp, retries, err := r.provider.Ask(r.ctx, req)
-	<-r.slots
-	r.retried.Add(int64(retries))
-	switch {
-	case errors.Is(err, ask.ErrOverSize):
-		r.refused.Add(1)
-		res.refused = true
-		return res, true
-	case err != nil:
-		if r.ctx.Err() != nil {
-			return unitResult{}, false
-		}
-		r.stop(err)
-		return unitResult{}, false
-	}
-	r.asked.Add(1)
-	r.tokens.Add(int64(resp.InputTokens))
-	if r.cache != nil {
-		// A failed write costs a request next time, not this answer.
-		_ = r.cache.Put(key, resp)
-	}
-	res.resp = &resp
-	return res, true
+	target    askTarget
+	reached   bool
+	unitCount int
+	results   []unitResult
+	loadErr   error
 }
 
 // isYes is whether an answer is the one the caller is looking for. A yes-or-no
@@ -589,56 +527,6 @@ func (o askOptions) units(s *model.Session) []ask.Unit {
 	return ask.WindowUnits(s, o.tier, o.window)
 }
 
-// askSession loads one session and asks its units. Windows of `ask session`
-// are asked in order and stop at the first yes, one finding being enough to
-// settle the question; every other form asks its units at once, bounded by the
-// shared request slots.
-func (r *askRun) askSession(t askTarget, loads chan struct{}) sessionResult {
-	out := sessionResult{target: t}
-	loads <- struct{}{}
-	sess, err := parse.Load(t.path)
-	<-loads
-	if err != nil {
-		out.loadErr = err
-		return out
-	}
-	out.units = r.opts.units(sess)
-	if r.opts.dryRun {
-		return out
-	}
-	if r.opts.stopAtFirst {
-		for _, u := range out.units {
-			res, ok := r.askUnit(u)
-			if !ok {
-				break
-			}
-			out.results = append(out.results, res)
-			if res.resp != nil && r.opts.isYes(res.resp.Answer) {
-				break
-			}
-		}
-		return out
-	}
-	results := make([]*unitResult, len(out.units))
-	var wg sync.WaitGroup
-	for i, u := range out.units {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if res, ok := r.askUnit(u); ok {
-				results[i] = &res
-			}
-		}()
-	}
-	wg.Wait()
-	for _, res := range results {
-		if res != nil {
-			out.results = append(out.results, *res)
-		}
-	}
-	return out
-}
-
 func runAsk(cmd *cobra.Command, args []string, noColor *bool) error {
 	started := time.Now()
 	o, err := parseAskOptions(cmd, args)
@@ -656,35 +544,73 @@ func runAsk(cmd *cobra.Command, args []string, noColor *bool) error {
 		return err
 	}
 
-	ctx, cancel := context.WithCancel(cmd.Context())
-	if cmd.Context() == nil {
-		ctx, cancel = context.WithCancel(context.Background())
-	}
-	defer cancel()
-	run := &askRun{opts: o, slots: make(chan struct{}, o.jobs), ctx: ctx, cancel: cancel}
-	if !o.dryRun {
-		run.provider = newAskProvider(key)
-	}
-	if c, err := ask.OpenCache(); err == nil {
-		run.cache = &c
-	}
+	// An interrupt cancels the run rather than killing the process, so the
+	// answers already paid for still print and the run is still recorded.
+	signals, stopSignals := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 
-	loads := make(chan struct{}, runtime.NumCPU())
-	sessions := make([]sessionResult, len(targets))
-	var wg sync.WaitGroup
+	sources := make([]ask.Source, len(targets))
 	for i, t := range targets {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sessions[i] = run.askSession(t, loads)
-		}()
+		sources[i] = ask.Source{Load: func() ([]ask.Unit, error) {
+			sess, err := parse.Load(t.path)
+			if err != nil {
+				return nil, err
+			}
+			return o.units(sess), nil
+		}}
 	}
-	wg.Wait()
+	sessions := make([]sessionResult, len(targets))
+	var cache *ask.Cache
+	if c, err := ask.OpenCache(); err == nil {
+		cache = &c
+	}
+	var dry dryRunCounts
+	// The progress line's own colour test, the one terminal() makes for stdout,
+	// since it is drawn on stderr, which may be a terminal when stdout is not.
+	progressOn := !o.dryRun && stderrIsTerminal()
+	progress := newAskProgress(cmd.ErrOrStderr(), progressOn, progressOn && !*noColor && os.Getenv("NO_COLOR") == "", len(targets))
+	stream := newAnswerStream(cmd.OutOrStdout(), o)
+
+	opts := ask.RunOptions{
+		Model: o.model, Question: o.question, Jobs: o.jobs,
+		StopAtFirst: o.stopAtFirst, IsYes: o.isYes, Cache: cache, NoCache: o.noCache,
+		OnAnswer: func(r ask.Result) {
+			if stream.enc != nil {
+				// A record on a terminal stdout would land after the line's text.
+				progress.clear()
+				stream.answer(fromEngine(r))
+				progress.draw(true)
+			}
+			progress.answered()
+		},
+		OnSession: func(d ask.SessionDone) {
+			s := sessionResult{target: targets[d.Source], reached: d.Reached, unitCount: len(d.Units), loadErr: d.LoadErr}
+			for _, r := range d.Results {
+				s.results = append(s.results, fromEngine(r))
+			}
+			sessions[d.Source] = s
+			if o.dryRun {
+				if !d.Reached {
+					dry.unreached++
+				}
+				dry.add(o, cache, d.Units)
+			}
+			progress.sessionDone()
+		},
+	}
+	if !o.dryRun {
+		opts.Provider = newAskProvider(key)
+	}
+	counts, fatal := ask.Run(signals, sources, opts)
+	progress.clear()
 
 	exit := 0
-	if o.dryRun {
-		err = writeDryRun(cmd.OutOrStdout(), o, run.cache, sessions)
-	} else {
+	switch {
+	case stream.err != nil:
+		err = stream.err
+	case o.dryRun:
+		err = writeDryRun(cmd.OutOrStdout(), o, dry, len(targets))
+	default:
 		err = writeAnswers(cmd, o, sessions, *noColor, keepTail)
 	}
 	if err != nil {
@@ -701,8 +627,12 @@ func runAsk(cmd *cobra.Command, args []string, noColor *bool) error {
 	}
 	var runErr error
 	switch {
-	case run.fatal != nil:
-		runErr = askFailure(run.fatal)
+	case signals.Err() != nil && o.dryRun:
+		runErr = &exitError{code: exInterrupted, err: errors.New("interrupted — the estimate above covers only the sessions read before it")}
+	case signals.Err() != nil:
+		runErr = &exitError{code: exInterrupted, err: errors.New("interrupted — the answers that finished are above, and cached, so a re-run asks only the rest")}
+	case fatal != nil:
+		runErr = askFailure(fatal)
 	case len(refusals) > 0:
 		runErr = &exitError{code: 1, err: refusalReport(o, refusals)}
 	}
@@ -710,7 +640,7 @@ func runAsk(cmd *cobra.Command, args []string, noColor *bool) error {
 	if errors.As(runErr, &ee) {
 		exit = ee.code
 	}
-	recordAskRun(cmd, o, started, exit, len(targets), sessions, run)
+	recordAskRun(cmd, o, started, exit, len(targets), sessions, dry, counts)
 	return runErr
 }
 
@@ -741,7 +671,16 @@ func refusalReport(o askOptions, refusals []unitResult) error {
 	case o.form == formSession:
 		b.WriteString("\nask again with a smaller --window")
 	default:
-		b.WriteString("\nask again with a smaller --context, or --state prose")
+		var smaller []string
+		if o.context > 0 {
+			smaller = append(smaller, "a smaller --context")
+		}
+		if o.tier != ask.Prose {
+			smaller = append(smaller, "--state prose")
+		}
+		if len(smaller) > 0 {
+			b.WriteString("\nask again with " + strings.Join(smaller, ", or "))
+		}
 	}
 	return errors.New(b.String())
 }
@@ -756,37 +695,106 @@ func plural(n int, noun string) string {
 // writeAnswers writes the run's answers in the format asked for.
 func writeAnswers(cmd *cobra.Command, o askOptions, sessions []sessionResult, noColor, keepTail bool) error {
 	out := cmd.OutOrStdout()
-	if machineFormat(o.format) {
-		var records []ask.Record
+	if o.format == "jsonl" {
+		return nil // written as each answer arrived, by answerStream
+	}
+	if o.format == "json" {
+		records := []ask.Record{}
 		for _, s := range sessions {
 			for _, res := range s.results {
 				records = append(records, answerRecord(o, res))
 			}
 		}
-		if o.format == "json" {
-			if records == nil {
-				records = []ask.Record{}
-			}
-			b, err := json.MarshalIndent(records, "", "  ")
-			if err != nil {
-				return err
-			}
-			_, err = out.Write(append(b, '\n'))
+		b, err := json.MarshalIndent(records, "", "  ")
+		if err != nil {
 			return err
 		}
-		enc := jsonl.New(out)
-		for _, rec := range records {
-			if err := enc.Emit("answer", rec.Session, time.Time{}, rec); err != nil {
-				return err
-			}
-		}
-		return nil
+		_, err = out.Write(append(b, '\n'))
+		return err
 	}
 	color, width := terminal(noColor)
 	if o.form == formSession {
 		return writeSessionAnswers(out, o, sessions, color, width, keepTail)
 	}
 	return writeTurnAnswers(out, o, sessions, color, width, keepTail)
+}
+
+// answerStream writes --format jsonl's records as their answers arrive, in the
+// order answered; every other format collects and writes at the end. Its first
+// write error is kept and stops further writes, since a reader that went away
+// will not come back for the next record.
+type answerStream struct {
+	enc *jsonl.Encoder
+	o   askOptions
+	err error
+}
+
+func newAnswerStream(w io.Writer, o askOptions) *answerStream {
+	s := &answerStream{o: o}
+	if o.format == "jsonl" {
+		s.enc = jsonl.New(w)
+	}
+	return s
+}
+
+func (s *answerStream) answer(res unitResult) {
+	if s.enc == nil || s.err != nil {
+		return
+	}
+	rec := answerRecord(s.o, res)
+	s.err = s.enc.Emit("answer", rec.Session, time.Time{}, rec)
+}
+
+// askProgress is the one stderr line a run shows at a terminal while it works:
+// answers in and sessions done. It counts only what it has, since sessions are
+// read as the run reaches them and their turns are not known ahead. It draws
+// once at the start, so a slow first request does not look like a hang, and
+// then at most every progressEvery, since cached answers can arrive by the
+// hundred in a second and each redraw is read out again by a screen reader.
+// clear erases it before anything else is printed, so it never ends up inside
+// a row.
+type askProgress struct {
+	w                 io.Writer
+	on, color         bool
+	sessions          int
+	answers, finished int
+	drawn             bool
+	last              time.Time
+}
+
+// progressEvery is a pick, not a measurement: four redraws a second reads as
+// moving without the flood the accessibility guidance warns against.
+const progressEvery = 250 * time.Millisecond
+
+func newAskProgress(w io.Writer, on, color bool, sessions int) *askProgress {
+	p := &askProgress{w: w, on: on, color: color, sessions: sessions}
+	p.draw(true)
+	return p
+}
+
+func (p *askProgress) answered() { p.answers++; p.draw(false) }
+
+func (p *askProgress) sessionDone() { p.finished++; p.draw(false) }
+
+// draw redraws the line, unless the last draw was too recent and force is off.
+// force is for the first draw and for restoring the line after clear.
+func (p *askProgress) draw(force bool) {
+	if !p.on || (!force && time.Since(p.last) < progressEvery) {
+		return
+	}
+	line := fmt.Sprintf("asking: %s in, %d of %s done", plural(p.answers, "answer"), p.finished, plural(p.sessions, "session"))
+	if p.color {
+		line = theme.Dim().Render(line)
+	}
+	fmt.Fprintf(p.w, "\r\x1b[K%s", line)
+	p.drawn, p.last = true, time.Now()
+}
+
+func (p *askProgress) clear() {
+	if p.drawn {
+		fmt.Fprint(p.w, "\r\x1b[K")
+		p.drawn = false
+	}
 }
 
 func answerRecord(o askOptions, res unitResult) ask.Record {
@@ -828,14 +836,18 @@ func writeTurnAnswers(w io.Writer, o askOptions, sessions []sessionResult, color
 		order int
 	}
 	var shown, refused []ranked
-	total := 0
+	selected, asked, unreached := 0, 0, 0
 	for i, s := range sessions {
 		match := s.target.match
 		if o.form == formOne {
 			match = search.Match{}
 		}
+		if !s.reached {
+			unreached++
+		}
+		selected += s.unitCount
 		for _, res := range s.results {
-			total++
+			asked++
 			switch {
 			case res.refused:
 				refused = append(refused, ranked{res, match, i})
@@ -870,11 +882,20 @@ func writeTurnAnswers(w io.Writer, o askOptions, sessions []sessionResult, color
 	if !stdoutIsTerminal() {
 		return nil
 	}
-	if len(shown) == 0 && len(refused) == 0 {
-		_, err := fmt.Fprintf(w, "%s\n", theme.Dim().Render(fmt.Sprintf("no turn is likely yes (0 of %d turns)", total)))
-		return err
+	// A stopped run asked fewer turns than it selected; the count names the
+	// rest, so a turn nobody asked is not read as one that said no.
+	count := fmt.Sprintf("%d of %s", len(shown), plural(selected, "turn"))
+	if asked < selected {
+		count += fmt.Sprintf(", %d not asked", selected-asked)
 	}
-	_, err := fmt.Fprintf(w, "%s\n", theme.Dim().Render(fmt.Sprintf("%d of %d turns", len(shown), total)))
+	// A session the run never read has no turns to count, so it is named apart.
+	if unreached > 0 {
+		count += fmt.Sprintf(", %s not reached", plural(unreached, "session"))
+	}
+	if len(shown) == 0 && len(refused) == 0 {
+		count = "no turn is likely yes (" + count + ")"
+	}
+	_, err := fmt.Fprintf(w, "%s\n", theme.Dim().Render(count))
 	return err
 }
 
@@ -920,14 +941,18 @@ func writeSessionAnswers(w io.Writer, o askOptions, sessions []sessionResult, co
 		case best != nil:
 			row.Answer, row.Span, row.Yes = fmt.Sprintf("yes %.2f", best.resp.Answer.Rank()), spanText(best.unit), true
 			yes = append(yes, yesAt{s.target.match.Session, best.unit, best.resp.Answer.Rank()})
+		case !s.reached, len(s.results) == 0 && s.unitCount > 0:
+			row.Answer = "not asked"
+		case len(s.results) < s.unitCount:
+			// A run stopped before this session's later windows: the ones asked
+			// said no, but the rest were never asked, so it is no finding.
+			row.Answer = "not finished"
 		case refused != nil:
 			row.Answer, row.Span = "refused: over size", spanText(refused.unit)
 		case highest >= 0:
 			row.Answer = fmt.Sprintf("no %.2f", highest)
-		case len(s.units) == 0:
+		case s.unitCount == 0:
 			row.Answer = "no turns"
-		default:
-			row.Answer = "not asked"
 		}
 		rows = append(rows, row)
 	}
@@ -962,41 +987,61 @@ func shellWord(s string) string {
 // writeDryRun prints what a run would send and what it would cost, sending
 // nothing. For `ask session` the figures are a ceiling, since where each
 // session stops cannot be known ahead.
-func writeDryRun(w io.Writer, o askOptions, cache *ask.Cache, sessions []sessionResult) error {
-	requests, cached, overCeiling, tokens := 0, 0, 0, 0
-	for _, s := range sessions {
-		for _, u := range s.units {
-			body, err := ask.Request{Model: o.model, State: u.State, Question: o.question}.Body()
-			if err != nil {
-				return err
-			}
-			requests++
-			if cache != nil && !o.noCache {
-				if _, ok := cache.Get(ask.Key(body, o.model)); ok {
-					cached++
-					continue
-				}
-			}
-			n := ask.EstimateTokens(body)
-			tokens += n
-			if n > ask.CeilingTokens {
-				overCeiling++
-			}
-		}
+func writeDryRun(w io.Writer, o askOptions, dry dryRunCounts, sessions int) error {
+	if dry.err != nil {
+		return dry.err
 	}
 	bound := ""
 	if o.stopAtFirst {
 		bound = "up to "
 	}
-	fmt.Fprintf(w, "would ask %s%s across %s, nothing sent\n", bound, plural(requests, "request"), plural(len(sessions), "session"))
-	if cached > 0 {
-		fmt.Fprintf(w, "  %d already answered in the cache, at no cost\n", cached)
+	fmt.Fprintf(w, "would ask %s%s across %s, nothing sent\n", bound, plural(dry.requests, "request"), plural(sessions, "session"))
+	if dry.cached > 0 {
+		fmt.Fprintf(w, "  %d already answered in the cache, at no cost\n", dry.cached)
 	}
-	fmt.Fprintf(w, "  ~%s input tokens, ~$%.4f at TypeSafe's price\n", groupThousands(tokens), float64(tokens)*ask.PricePerToken)
-	if overCeiling > 0 {
-		fmt.Fprintf(w, "  %s likely over TypeSafe's size ceiling, which it would refuse\n", plural(overCeiling, "request"))
+	fmt.Fprintf(w, "  ~%s input tokens, ~$%.4f at TypeSafe's price\n", groupThousands(dry.tokens), float64(dry.tokens)*ask.PricePerToken)
+	if dry.overCeiling > 0 {
+		fmt.Fprintf(w, "  %s likely over TypeSafe's size ceiling, which it would refuse\n", plural(dry.overCeiling, "request"))
+	}
+	if dry.unreached > 0 {
+		fmt.Fprintf(w, "  stopped before reading %s, which these figures leave out\n", plural(dry.unreached, "session"))
 	}
 	return nil
+}
+
+// dryRunCounts sizes a dry run one session at a time, as the engine reports
+// each, so a dry run holds no more sessions than a real one.
+type dryRunCounts struct {
+	requests, cached, overCeiling, tokens int
+	// unreached counts sessions a stopped dry run never read, which the figures
+	// above it therefore leave out.
+	unreached int
+	err       error
+}
+
+func (d *dryRunCounts) add(o askOptions, cache *ask.Cache, units []ask.Unit) {
+	for _, u := range units {
+		if d.err != nil {
+			return
+		}
+		_, body, key, err := ask.RequestFor(o.model, o.question, u)
+		if err != nil {
+			d.err = err
+			return
+		}
+		d.requests++
+		if cache != nil && !o.noCache {
+			if _, ok := cache.Get(key); ok {
+				d.cached++
+				continue
+			}
+		}
+		n := ask.EstimateTokens(body)
+		d.tokens += n
+		if n > ask.CeilingTokens {
+			d.overCeiling++
+		}
+	}
 }
 
 func groupThousands(n int) string {
@@ -1013,21 +1058,18 @@ func groupThousands(n int) string {
 
 // recordAskRun appends the run's counts to the run log. A log that cannot be
 // written is said on stderr and changes nothing about the run's exit.
-func recordAskRun(cmd *cobra.Command, o askOptions, started time.Time, exit, selected int, sessions []sessionResult, run *askRun) {
+func recordAskRun(cmd *cobra.Command, o askOptions, started time.Time, exit, selected int, sessions []sessionResult, dry dryRunCounts, counts ask.Counts) {
 	path, err := ask.RunLogPath()
 	if err == nil {
-		requests := 0
+		requests := dry.requests
 		for _, s := range sessions {
 			requests += len(s.results)
-			if o.dryRun {
-				requests += len(s.units)
-			}
 		}
 		err = ask.AppendRun(path, ask.RunRecord{
 			Start: started.UTC(), Seconds: time.Since(started).Seconds(), Form: string(o.form), Exit: exit,
 			DryRun: o.dryRun, Sessions: selected, Requests: requests,
-			Asked: int(run.asked.Load()), Cached: int(run.cached.Load()), Refused: int(run.refused.Load()),
-			Retried: int(run.retried.Load()), InputTokens: int(run.tokens.Load()),
+			Asked: counts.Asked, Cached: counts.Cached, Refused: counts.Refused,
+			Retried: counts.Retried, InputTokens: counts.InputTokens,
 		})
 	}
 	if err != nil {

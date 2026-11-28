@@ -215,8 +215,12 @@ func decode(q Question, body []byte) (Response, error) {
 		if got.Type != "choice" || got.Choice == "" {
 			return Response{}, fmt.Errorf("TypeSafe answered a choice with type %q", got.Type)
 		}
+		p, ok := got.Probabilities[got.Choice]
+		if !ok {
+			return Response{}, fmt.Errorf("TypeSafe chose %q but gave it no probability", got.Choice)
+		}
 		out.Answer.Choice = got.Choice
-		out.Answer.Probability = got.Probabilities[got.Choice]
+		out.Answer.Probability = p
 		out.Answer.Options = got.Probabilities
 	case Scale:
 		if got.Type != "score" || len(got.Probabilities) == 0 {
@@ -253,7 +257,8 @@ var (
 	ErrOverSize = errors.New("over size")
 	// ErrUnauthorized is a missing or rejected key.
 	ErrUnauthorized = errors.New("TypeSafe rejected the key in " + KeyVariable)
-	// ErrBusy is a provider still busy after every attempt.
+	// ErrBusy is a provider still busy, or still failing with a server error,
+	// after every attempt.
 	ErrBusy = errors.New("TypeSafe is busy")
 	// ErrUnavailable is a provider that could not be reached.
 	ErrUnavailable = errors.New("TypeSafe could not be reached")
@@ -278,17 +283,30 @@ type Client struct {
 	Key      string
 	Endpoint string
 	HTTP     *http.Client
-	// Sleep waits between attempts; tests replace it so a retry costs nothing.
-	Sleep func(time.Duration)
+	// Sleep waits between attempts and returns early with the context's error
+	// once it is cancelled, so an interrupt is not held up by a backoff; tests
+	// replace it so a retry costs nothing.
+	Sleep func(context.Context, time.Duration) error
 }
 
 // NewClient is a client for the live endpoint with the given key.
 func NewClient(key string) *Client {
-	return &Client{Key: key, Endpoint: Endpoint, HTTP: &http.Client{Timeout: 2 * time.Minute}, Sleep: time.Sleep}
+	return &Client{Key: key, Endpoint: Endpoint, HTTP: &http.Client{Timeout: 2 * time.Minute}, Sleep: sleepContext}
 }
 
-// Ask sends one request, retrying a busy response with jittered exponential
-// backoff. The jitter matters because --jobs requests run at once: fixed delays
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Ask sends one request, retrying a busy response or a server error with
+// jittered exponential backoff. The jitter matters because --jobs requests run at once: fixed delays
 // would send every retry back together and meet the same limit again.
 //
 // The request is a question about content and changes nothing on the
@@ -314,12 +332,14 @@ func (c *Client) Ask(ctx context.Context, r Request) (Response, Attempts, error)
 			return Response{}, retries, ErrUnauthorized
 		case status == http.StatusBadRequest && strings.Contains(string(reply), "max_tokens_exceeded"):
 			return Response{}, retries, ErrOverSize
-		case status == http.StatusTooManyRequests || status == 529:
+		case status == http.StatusTooManyRequests || status >= 500:
 			if attempt >= MaxAttempts {
 				return Response{}, retries, fmt.Errorf("%w after %d attempts (HTTP %d)", ErrBusy, attempt, status)
 			}
 			retries++
-			c.Sleep(backoff(attempt))
+			if err := c.Sleep(ctx, backoff(attempt)); err != nil {
+				return Response{}, retries, err
+			}
 		default:
 			return Response{}, retries, fmt.Errorf("TypeSafe answered HTTP %d: %s", status, firstLine(reply))
 		}

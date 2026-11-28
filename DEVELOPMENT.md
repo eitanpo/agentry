@@ -46,6 +46,15 @@ reflected in the global `agentry`.
   Test stdout is not a TTY, so lipgloss auto-detects "no color" and strips all lipgloss styling
   (backgrounds, foregrounds) even when `Options.Color` is true — glamour keeps its own colors,
   which makes the stripping easy to miss.
+- A usage-error test must check the message as well as the exit code. A test runs in a
+  directory with no Claude project, and "no Claude project for this directory" exits with the
+  same usage code, so a command whose own check was removed still reaches that error and the
+  test passes. Assert that stderr names the flag or word the case is about.
+- To judge a change to what a run keeps in memory, read the live heap after each collection
+  (`GODEBUG=gctrace=1`, the middle figure of `A->B->C MB`), not peak resident size from
+  `/usr/bin/time -l`: the collector lets garbage pile up between collections, so peak size
+  can rise for a run that holds less. Measure `agentry list` over the same selection beside
+  it, since selecting sessions reads every candidate's summary and can set the peak on its own.
 
 ## Auto build-test-install hook (optional, per-developer)
 

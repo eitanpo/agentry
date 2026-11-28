@@ -316,8 +316,8 @@ next: `ask turn` on the yes sessions to find every matching turn, and `agentry v
 read the span. A number beside an answer ranks turns; it is not a count of how often something happened.
 
 **`ask` sends session content to TypeSafe**, the provider of the Jev model that answers — the only
-agentry verb that sends anything off your machine. By default a turn goes as its prompt, its reply, a
-one-line summary of each tool call, and the exchange before it; the assistant's reasoning is not sent,
+agentry verb that sends anything off your machine. By default a turn goes alone, as its prompt, its
+reply and a one-line summary of each tool call; the assistant's reasoning is not sent,
 and neither is any tool's output unless you pass `--state all`. Set your key in `TYPESAFE_API_KEY`;
 there is no flag for it. There is no confirmation before a run sends — `--dry-run` shows what one would
 send and cost first. Answers are cached, so re-running with another `--min` costs nothing.
@@ -343,14 +343,14 @@ send and cost first. Answers are cached, so re-running with another `--min` cost
 | `ask QUESTION [id]`, `ask turn QUESTION`, `ask session QUESTION` | — | — | Put a plain-words question to a session's turns. Bare asks the session `view` would show, or the one an id names; `turn` asks every turn across the sessions the listing's selection flags choose, and `session` answers yes or no per session from windows of turns, stopping at the first yes. Neither noun is capped. The question may be a question or a statement; one per run. Sends session content to TypeSafe, with the key read from `TYPESAFE_API_KEY` — unset or rejected exits 78. A request too large to send is refused, listed at the end, and the run exits 1. |
 | `--choices a,b,…`, `--scale a,b,…` | `ask` | yes/no | Pick one of these options, or rate on these ordered levels, instead of answering yes or no. Not both. Every answer prints unless `--min` is passed; on `ask session` only with `--whole`. |
 | `--state prose\|calls\|all` | `ask` | `calls` | What each turn sends: `prose` its prompt and reply; `calls` adds each tool call's name and one-line argument summary; `all` adds the assistant's reasoning, every tool's output and subagent streams — file contents and command output included. |
-| `--context N` | `ask` | `1` | Earlier exchanges sent with each turn, for a question about how a prompt answered the reply before it. Not on `ask session`, whose windows already hold the turns before. |
+| `--context N` | `ask` | `0` | Earlier exchanges sent with each turn, for a prompt that cannot be read without the reply before it, such as a bare "no". Off by default, because a turn sent with the one before it is answered for what that earlier turn did too. Not on `ask session`, whose windows already hold the turns before. |
 | `--window N` | `ask session` | `8` | Turns per window; each window starts `N/2` turns after the last, so a pattern of up to `N/2+1` turns sits whole in one. A larger window reads more that is unrelated to the question. |
 | `--all-windows`, `--whole` | `ask session` | off | Ask every window instead of stopping at the first yes; or send each session as one request, for a question about the run as a whole — a session too large for that is refused. |
 | `--session ID,…` | `ask turn`, `ask session` | — | Only these sessions, by id or prefix in any project; no other selector beside it. What the closing line of `ask session` uses to narrow `ask turn` to the yes sessions. |
 | `--min P` | `ask` | `0.5` | The probability from which an answer counts as yes. |
-| `--all` | `ask` | off | Print every turn or session with its answer, not only the likely yes. |
+| `--all` | `ask`, `ask turn` | off | Print every turn with its answer, not only the likely yes. `ask session` already prints every session, so it refuses the flag. |
 | `--provider-model ID` | `ask` | `jev-1.14.0` | The model that answers, pinned rather than following the provider's `jev-latest` alias, so answers do not shift when the alias moves. |
-| `--jobs N` | `ask` | `4` | Requests in flight at once. A busy provider is retried with backoff, five attempts, then the run prints what finished and exits 75. |
+| `--jobs N` | `ask` | `4` | Requests in flight at once, and sessions held in memory at once. With `--format jsonl` each answer is written as it arrives, in the order answered; at a terminal a progress line on stderr counts answers and sessions done. A busy provider or a server error is retried with backoff, five attempts, then the run prints what finished and exits 75. Ctrl-C prints the answers that finished and exits 130; they are cached, so a re-run asks only the rest. |
 | `--dry-run` | `ask` | off | Print what would be asked and the estimated cost, and send nothing; needs no key, and takes no machine `--format`. For `ask session` the figure is a ceiling, since early stops cannot be known ahead. |
 | `--no-cache` | `ask` | off | Ask again rather than reuse cached answers; the new answers are still cached. |
 | `-F`, `--fixed-strings` | `search`, `list` | off | Read the pattern as text, not as a regular expression — `agentry search -F "compilePattern("` finds that call instead of erroring on the unclosed group. Matching stays case-insensitive; the flag chooses how the pattern is read, not how it is compared. On `list` it governs `--reply-matches` (and its `--not-` twin), and passing it to a listing that gave no pattern filter is a usage error rather than a flag silently doing nothing. |

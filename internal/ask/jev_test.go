@@ -31,7 +31,7 @@ func fakeServer(t *testing.T, handle func(n int, body map[string]any) (int, stri
 		_, _ = io.WriteString(w, reply)
 	}))
 	t.Cleanup(srv.Close)
-	c := &Client{Key: "test-key-not-real", Endpoint: srv.URL, HTTP: srv.Client(), Sleep: func(time.Duration) {}}
+	c := &Client{Key: "test-key-not-real", Endpoint: srv.URL, HTTP: srv.Client(), Sleep: func(context.Context, time.Duration) error { return nil }}
 	return c, &bodies, &auths
 }
 
@@ -115,6 +115,7 @@ func TestFailures(t *testing.T) {
 		{"over size", 400, `{"detail":{"error_type":"max_tokens_exceeded"}}`, ErrOverSize},
 		{"rejected key", 401, `{"detail":"bad key"}`, ErrUnauthorized},
 		{"overloaded throughout", 529, `{}`, ErrBusy},
+		{"server error throughout", 502, `bad gateway`, ErrBusy},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -151,9 +152,54 @@ func TestBusyThenAnswered(t *testing.T) {
 	}
 }
 
+// A server error is retried like a busy response, so one bad gateway does not
+// end a run.
+func TestServerErrorThenAnswered(t *testing.T) {
+	c, bodies, _ := fakeServer(t, func(n int, _ map[string]any) (int, string) {
+		if n == 1 {
+			return 503, `unavailable`
+		}
+		return 200, noulReply
+	})
+	_, retries, err := c.Ask(context.Background(), Request{Question: Question{Kind: YesNo, Text: "x"}})
+	if err != nil || retries != 1 || len(*bodies) != 2 {
+		t.Errorf("err = %v, retries = %d, sent = %d", err, retries, len(*bodies))
+	}
+}
+
+// A run cancelled during a backoff stops waiting at once, ending in the
+// cancellation rather than in another attempt.
+func TestBackoffStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, bodies, _ := fakeServer(t, func(int, map[string]any) (int, string) { return 429, `{}` })
+	// Cancelled as the backoff starts, which is where an interrupt lands while a
+	// busy provider is being waited out.
+	c.Sleep = func(ctx context.Context, d time.Duration) error {
+		cancel()
+		return sleepContext(ctx, d)
+	}
+	_, _, err := c.Ask(ctx, Request{Question: Question{Kind: YesNo, Text: "x"}})
+	if !errors.Is(err, context.Canceled) || len(*bodies) != 1 {
+		t.Errorf("err = %v after %d attempts, want the cancellation after 1", err, len(*bodies))
+	}
+}
+
+// A chosen option the response gives no probability for is an error, not a
+// 0.00 that would print as a confident answer.
+func TestChoiceWithoutProbabilityIsAnError(t *testing.T) {
+	c, _, _ := fakeServer(t, func(int, map[string]any) (int, string) {
+		return 200, `{"answers":{"q":{"type":"choice","choice":"edit","probabilities":{"answer":0.6}}},"usage":{"input_tokens":1}}`
+	})
+	_, _, err := c.Ask(context.Background(), Request{Question: Question{Kind: Choice, Text: "x", Options: []string{"edit", "answer"}}})
+	if err == nil || !strings.Contains(err.Error(), "no probability") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 // An unreachable endpoint is told apart from a busy one.
 func TestUnreachable(t *testing.T) {
-	c := &Client{Key: "k", Endpoint: "http://127.0.0.1:1", HTTP: &http.Client{Timeout: time.Second}, Sleep: func(time.Duration) {}}
+	c := &Client{Key: "k", Endpoint: "http://127.0.0.1:1", HTTP: &http.Client{Timeout: time.Second}, Sleep: func(context.Context, time.Duration) error { return nil }}
 	_, _, err := c.Ask(context.Background(), Request{Question: Question{Kind: YesNo, Text: "x"}})
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v", err)

@@ -2,13 +2,17 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/eitanpo/agentry/internal/ask"
 	"github.com/eitanpo/agentry/internal/locate"
@@ -183,6 +187,78 @@ func longFixture(t *testing.T, n int, id string) {
 	}
 }
 
+// sessionsFixture writes one project holding a session per id, each with the
+// given number of turns, the first id the oldest and each next one a day later.
+func sessionsFixture(t *testing.T, turns map[string]int, order []string) {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	orig := locate.ProjectsRoot
+	locate.ProjectsRoot = root
+	t.Cleanup(func() { locate.ProjectsRoot = orig })
+	dir := filepath.Join(root, locate.ProjectDirName(cwd))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for day, id := range order {
+		var b strings.Builder
+		for i := 1; i <= turns[id]; i++ {
+			fmt.Fprintf(&b, `{"type":"user","timestamp":"2026-05-%02dT10:%02d:00Z","cwd":%q,"message":{"role":"user","content":"prompt %d of %s"}}`+"\n", 10+day, i, cwd, i, id[:4])
+			fmt.Fprintf(&b, `{"type":"assistant","timestamp":"2026-05-%02dT10:%02d:05Z","cwd":%q,"message":{"role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"text","text":"reply %d"}]}}`+"\n", 10+day, i, cwd, i)
+		}
+		if err := os.WriteFile(filepath.Join(dir, id+".jsonl"), []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Rows across several sessions keep the order they print in whatever order
+// their answers arrive: ask turn ranks and breaks ties by session, and ask
+// session lists sessions oldest first. Answers here arrive in reverse.
+func TestAskManySessionsKeepOrder(t *testing.T) {
+	ids := []string{"aaaa0000-0000-4000-8000-000000000001", "bbbb0000-0000-4000-8000-000000000002", "cccc0000-0000-4000-8000-000000000003"}
+	sessionsFixture(t, map[string]int{ids[0]: 3, ids[1]: 3, ids[2]: 3}, ids)
+	replayRun(t, func(turns []int) (ask.Response, error) {
+		// Later turns answer first, so arrival order is not row order.
+		time.Sleep(time.Duration(4-turns[0]) * 5 * time.Millisecond)
+		return yesNo(0.9), nil
+	})
+	_, stdout, _ := exec("ask", "turn", "x")
+	var order []string
+	for _, line := range strings.Split(stdout, "\n") {
+		for _, id := range ids {
+			if strings.Contains(line, id[:4]) {
+				order = append(order, id[:4])
+			}
+		}
+	}
+	if strings.Join(order, " ") != "cccc cccc cccc bbbb bbbb bbbb aaaa aaaa aaaa" {
+		t.Errorf("ask turn row order %v:\n%s", order, stdout)
+	}
+	_, stdout, _ = exec("ask", "session", "x")
+	if a, c := strings.Index(stdout, "aaaa"), strings.Index(stdout, "cccc"); a < 0 || c < 0 || a > c {
+		t.Errorf("ask session rows not oldest first:\n%s", stdout)
+	}
+	// --format json is a document read whole, so it keeps selection order and,
+	// within a session, turn order — not the order answers came back in.
+	_, stdout, _ = exec("ask", "turn", "x", "--format", "json", "--all")
+	var records []ask.Record
+	if err := json.Unmarshal([]byte(stdout), &records); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range records {
+		got = append(got, fmt.Sprintf("%s%d", r.Session[:1], r.Turns[0]))
+	}
+	if strings.Join(got, " ") != "c1 c2 c3 b1 b2 b3 a1 a2 a3" {
+		t.Errorf("json order %v, want selection then turn order", got)
+	}
+}
+
 // ask session reads windows in order and stops at the first yes, then prints the
 // commands to go next with the id and span filled in.
 func TestAskSessionStopsAtFirstYes(t *testing.T) {
@@ -225,8 +301,30 @@ func TestAskRefusalExitsOne(t *testing.T) {
 	if !hasRow(stdout, "refused: over size", "turn 1") || !hasRow(stdout, "0.90", "turn 2") {
 		t.Errorf("stdout:\n%s", stdout)
 	}
-	if !strings.Contains(stderr, "1 request refused") || !strings.Contains(stderr, "--context") {
+	// At the default context of 0 there is no smaller --context to suggest.
+	if !strings.Contains(stderr, "1 request refused") || !strings.Contains(stderr, "--state prose") || strings.Contains(stderr, "--context") {
 		t.Errorf("stderr: %s", stderr)
+	}
+	if _, _, stderr := exec("ask", "x", "--context", "1"); !strings.Contains(stderr, "a smaller --context") {
+		t.Errorf("with --context 1, stderr: %s", stderr)
+	}
+}
+
+// A turn goes alone unless --context asks for the exchanges before it: sent
+// with the turn before, it is answered for what that turn did.
+func TestAskSendsTurnAlone(t *testing.T) {
+	searchFixture(t, "sample.jsonl", askFixtureID)
+	seen := replayRun(t, yesOn(2))
+	if code, _, stderr := exec("ask", "x"); code != 0 {
+		t.Fatalf("code %d: %s", code, stderr)
+	}
+	if len(*seen) < 2 {
+		t.Fatalf("%d requests, want one per turn", len(*seen))
+	}
+	for _, r := range *seen {
+		if raw, _ := json.Marshal(r.State); strings.Contains(string(raw), `"before"`) {
+			t.Errorf("default run sent an earlier exchange: %s", raw)
+		}
 	}
 }
 
@@ -323,6 +421,229 @@ func TestAskRecordsTheRun(t *testing.T) {
 	}
 }
 
+// An interrupt mid-run prints the answers that finished, records the run and
+// exits 130, rather than killing the process and losing what was paid for. The
+// test sends itself a real SIGINT, so a run that stopped catching it would end
+// the test binary, which fails as loudly as an assertion.
+func TestAskInterruptKeepsFinishedAnswers(t *testing.T) {
+	searchFixture(t, "sample.jsonl", askFixtureID)
+	firstAnswered := make(chan struct{})
+	interrupt := interrupter()
+	providerRun(t, func(ctx context.Context, turns []int) (ask.Response, error) {
+		if turns[0] == 1 {
+			close(firstAnswered)
+			return yesNo(0.9), nil
+		}
+		<-firstAnswered
+		return ask.Response{}, interrupt(ctx)
+	})
+	code, stdout, stderr := exec("ask", "x")
+	if code != exInterrupted {
+		t.Fatalf("code %d, stderr: %s", code, stderr)
+	}
+	if !hasRow(stdout, "0.90", "turn 1") || !strings.Contains(stdout, "1 of 3 turns, 2 not asked") || !strings.Contains(stderr, "interrupted") {
+		t.Errorf("stdout:\n%s\nstderr: %s", stdout, stderr)
+	}
+	path, _ := ask.RunLogPath()
+	if raw, err := os.ReadFile(path); err != nil || !strings.Contains(string(raw), `"exit":130`) {
+		t.Errorf("run log: %s, %v", raw, err)
+	}
+}
+
+// A session whose windows were cut off before any said yes is not finished,
+// not a no: its later windows were never asked. Both run-stopping exits that
+// print what finished — an interrupt and a provider busy throughout — are held
+// to it.
+func TestAskSessionUnfinishedIsNotANo(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(ctx context.Context) error
+		code int
+	}{
+		{"interrupted", interrupter(), exInterrupted},
+		{"busy", func(context.Context) error { return ask.ErrBusy }, exTempFail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			longFixture(t, 10, "0a7c19f0-0000-4000-8000-000000000002")
+			providerRun(t, func(ctx context.Context, turns []int) (ask.Response, error) {
+				if turns[0] == 1 {
+					return yesNo(0.1), nil
+				}
+				return ask.Response{}, tc.stop(ctx)
+			})
+			code, stdout, stderr := exec("ask", "session", "x", "--window", "4")
+			if code != tc.code {
+				t.Fatalf("code %d, stderr: %s", code, stderr)
+			}
+			if !strings.Contains(stdout, "not finished") || strings.Contains(stdout, "no 0.10") {
+				t.Errorf("stdout:\n%s", stdout)
+			}
+		})
+	}
+}
+
+// --format jsonl writes each answer as it arrives, so a reader can act on the
+// first record while later requests are still out. The provider holds every
+// answer after the first until stdout has been written to; a run that buffers
+// its records never writes, and the held requests give up at the ceiling.
+func TestAskJSONLStreams(t *testing.T) {
+	searchFixture(t, "sample.jsonl", askFixtureID)
+	out := &firstWriteSignal{written: make(chan struct{})}
+	providerRun(t, func(ctx context.Context, turns []int) (ask.Response, error) {
+		if turns[0] == 1 {
+			return yesNo(0.9), nil
+		}
+		select {
+		case <-out.written:
+			return yesNo(0.1), nil
+		case <-time.After(5 * time.Second): // a ceiling only a buffering run reaches
+			return ask.Response{}, errors.New("no record was written while this request was out")
+		case <-ctx.Done():
+			return ask.Response{}, ctx.Err()
+		}
+	})
+	root := newRootCmd("test", nil)
+	root.SetOut(out)
+	var errBuf strings.Builder
+	root.SetErr(&errBuf)
+	if code := run(root, []string{"ask", "x", "--format", "jsonl"}); code != 0 {
+		t.Fatalf("code %d: %s", code, errBuf.String())
+	}
+	if n := strings.Count(out.String(), "\n"); n != fixtureTurns(t) {
+		t.Errorf("%d records, want one per turn:\n%s", n, out.String())
+	}
+}
+
+// firstWriteSignal is a writer that closes written on its first write.
+type firstWriteSignal struct {
+	mu      sync.Mutex
+	b       strings.Builder
+	written chan struct{}
+	once    sync.Once
+}
+
+func (w *firstWriteSignal) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.once.Do(func() { close(w.written) })
+	return w.b.Write(p)
+}
+
+func (w *firstWriteSignal) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.String()
+}
+
+// Sessions a stopped run never read are not asked, never "no turns" and never a
+// no, and the turn forms' closing count names them apart, having no turns of
+// theirs to count. One job holds one session, so an interrupt on the first
+// request leaves the other four unread.
+func TestAskUnreachedSessions(t *testing.T) {
+	ids := []string{
+		"aaaa0000-0000-4000-8000-000000000001", "bbbb0000-0000-4000-8000-000000000002",
+		"cccc0000-0000-4000-8000-000000000003", "dddd0000-0000-4000-8000-000000000004",
+		"eeee0000-0000-4000-8000-000000000005",
+	}
+	for _, form := range []string{"turn", "session"} {
+		t.Run(form, func(t *testing.T) {
+			turns := map[string]int{}
+			for _, id := range ids {
+				turns[id] = 3
+			}
+			sessionsFixture(t, turns, ids)
+			interrupt := interrupter()
+			providerRun(t, func(ctx context.Context, _ []int) (ask.Response, error) {
+				return ask.Response{}, interrupt(ctx)
+			})
+			code, stdout, stderr := exec("ask", form, "x", "--jobs", "1")
+			if code != exInterrupted {
+				t.Fatalf("code %d: %s", code, stderr)
+			}
+			if form == "turn" && !strings.Contains(stdout, "4 sessions not reached") {
+				t.Errorf("closing count does not name the unreached sessions:\n%s", stdout)
+			}
+			if form == "session" && (strings.Count(stdout, "not asked") != len(ids) || strings.Contains(stdout, "no turns")) {
+				t.Errorf("want every session not asked:\n%s", stdout)
+			}
+		})
+	}
+}
+
+// A dry run stopped before reading every session says its figures leave those
+// out, rather than printing a partial estimate as the whole one. A context
+// cancelled before the run stands in for the interrupt.
+func TestAskDryRunStoppedSaysSo(t *testing.T) {
+	searchFixture(t, "sample.jsonl", askFixtureID)
+	replayRun(t, yesOn(2))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	root := newRootCmd("test", nil)
+	root.SetContext(ctx)
+	var out, errBuf strings.Builder
+	root.SetOut(&out)
+	root.SetErr(&errBuf)
+	code := run(root, []string{"ask", "x", "--dry-run"})
+	if code != exInterrupted || !strings.Contains(out.String(), "stopped before reading 1 session") || !strings.Contains(errBuf.String(), "estimate above covers only") {
+		t.Errorf("code %d\nstdout: %s\nstderr: %s", code, out.String(), errBuf.String())
+	}
+}
+
+// At a terminal the run draws a progress line on stderr and erases it before
+// anything else prints; elsewhere it draws nothing.
+func TestAskProgressLine(t *testing.T) {
+	for _, tty := range []bool{true, false} {
+		searchFixture(t, "sample.jsonl", askFixtureID)
+		replayRun(t, yesOn(2))
+		orig := stderrIsTerminal
+		stderrIsTerminal = func() bool { return tty }
+		_, _, stderr := exec("ask", "x", "--no-cache")
+		stderrIsTerminal = orig
+		drawn, erased := strings.LastIndex(stderr, "asking: "), strings.LastIndex(stderr, "\r\x1b[K")
+		switch {
+		case tty && (drawn < 0 || erased < drawn):
+			t.Errorf("at a terminal, the progress line was not drawn and then erased: %q", stderr)
+		case !tty && drawn >= 0:
+			t.Errorf("off a terminal, a progress line was drawn: %q", stderr)
+		}
+	}
+}
+
+// providerRun is replayRun with a provider that sees the run's context, for a
+// test that has to wait on the run's own cancellation.
+func providerRun(t *testing.T, answer func(ctx context.Context, turns []int) (ask.Response, error)) {
+	t.Helper()
+	replayRun(t, nil) // its key, cache, run log and terminal; the provider is replaced below
+	newAskProvider = func(string) ask.Provider { return contextProvider{t, answer} }
+}
+
+type contextProvider struct {
+	t      *testing.T
+	answer func(ctx context.Context, turns []int) (ask.Response, error)
+}
+
+func (p contextProvider) Ask(ctx context.Context, r ask.Request) (ask.Response, ask.Attempts, error) {
+	resp, err := p.answer(ctx, turnsOf(p.t, r.State))
+	return resp, 0, err
+}
+
+// interrupter returns a stop that sends this process one real SIGINT and then
+// waits for the run to cancel itself in answer. The ten seconds are a ceiling
+// only a run that stopped catching the signal reaches; a working run cancels
+// within milliseconds, and a run with no handler at all is killed outright.
+func interrupter() func(ctx context.Context) error {
+	var once sync.Once
+	return func(ctx context.Context) error {
+		once.Do(func() { _ = syscall.Kill(os.Getpid(), syscall.SIGINT) })
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+			return errors.New("the interrupt never cancelled the run")
+		}
+	}
+}
+
 // A choice is sent as a choice and printed with its option.
 func TestAskChoice(t *testing.T) {
 	searchFixture(t, "sample.jsonl", askFixtureID)
@@ -339,27 +660,33 @@ func TestAskChoice(t *testing.T) {
 }
 
 // Flags that belong to another form, or contradict each other, are usage errors
-// before anything is read or sent.
+// before anything is read or sent. Each case also checks the message names what
+// it is about: a run that got past the check fails to find a project here, which
+// exits with the same usage code and would pass on the code alone.
 func TestAskUsageErrors(t *testing.T) {
 	t.Setenv(ask.KeyVariable, "test-key-not-real")
-	for _, args := range [][]string{
-		{"ask", "x", "--whole"},
-		{"ask", "turn", "x", "--window", "4"},
-		{"ask", "session", "x", "--context", "2"},
-		{"ask", "x", "--choices", "a,b", "--scale", "c,d"},
-		{"ask", "x", "--choices", "a"},
-		{"ask", "session", "x", "--choices", "a,b"},
-		{"ask", "x", "--session", "abc"},
-		{"ask", "turn", "x", "--session", "abc", "--since", "7d"},
-		{"ask", "x", "abc", "--from", "cli"},
-		{"ask", "x", "--state", "everything"},
-		{"ask", "x", "--min", "2"},
-		{"ask", "x", "--dry-run", "--format", "json"},
-		{"ask", "turn"},
-		{"ask", "  "},
+	for _, tc := range []struct {
+		args  []string
+		names string
+	}{
+		{[]string{"ask", "x", "--whole"}, "--whole"},
+		{[]string{"ask", "turn", "x", "--window", "4"}, "--window"},
+		{[]string{"ask", "session", "x", "--context", "2"}, "--context"},
+		{[]string{"ask", "session", "x", "--all"}, "--all"},
+		{[]string{"ask", "x", "--choices", "a,b", "--scale", "c,d"}, "--choices and --scale"},
+		{[]string{"ask", "x", "--choices", "a"}, "at least two"},
+		{[]string{"ask", "session", "x", "--choices", "a,b"}, "--whole"},
+		{[]string{"ask", "x", "--session", "abc"}, "--session"},
+		{[]string{"ask", "turn", "x", "--session", "abc", "--since", "7d"}, "--since"},
+		{[]string{"ask", "x", "abc", "--from", "cli"}, "--from"},
+		{[]string{"ask", "x", "--state", "everything"}, "--state"},
+		{[]string{"ask", "x", "--min", "2"}, "--min"},
+		{[]string{"ask", "x", "--dry-run", "--format", "json"}, "--dry-run"},
+		{[]string{"ask", "turn"}, "no question"},
+		{[]string{"ask", "  "}, "empty"},
 	} {
-		if code, _, stderr := exec(args...); code != exUsage {
-			t.Errorf("%v: code %d, stderr %q", args, code, stderr)
+		if code, _, stderr := exec(tc.args...); code != exUsage || !strings.Contains(stderr, tc.names) {
+			t.Errorf("%v: code %d, stderr %q, want a usage error naming %q", tc.args, code, stderr, tc.names)
 		}
 	}
 }
@@ -389,16 +716,23 @@ func hasRow(out string, fields ...string) bool {
 func TestAskConfig(t *testing.T) {
 	searchFixture(t, "sample.jsonl", askFixtureID)
 	seen := replayRun(t, yesOn(2))
-	set := fileSettings(nil, map[string]map[string]string{"ask": {"provider-model": "jev-test", "state": "prose", "context": "0"}})
+	set := fileSettings(nil, map[string]map[string]string{"ask": {"provider-model": "jev-test", "state": "prose", "context": "1"}})
 	if code, _, stderr := execWith(set, "ask", "x"); code != 0 {
 		t.Fatalf("code %d: %s", code, stderr)
 	}
-	r := (*seen)[0]
-	if r.Model != "jev-test" {
-		t.Errorf("model %q, want the file's", r.Model)
+	sentBefore := false
+	for _, r := range *seen {
+		if r.Model != "jev-test" {
+			t.Errorf("model %q, want the file's", r.Model)
+		}
+		raw, _ := json.Marshal(r.State)
+		if strings.Contains(string(raw), `"calls"`) {
+			t.Errorf("state ignores the file's state: %s", raw)
+		}
+		sentBefore = sentBefore || strings.Contains(string(raw), `"before"`)
 	}
-	if raw, _ := json.Marshal(r.State); strings.Contains(string(raw), `"calls"`) || strings.Contains(string(raw), `"before"`) {
-		t.Errorf("state ignores the file's state and context: %s", raw)
+	if !sentBefore {
+		t.Errorf("no request carried an earlier exchange: the file's context was ignored")
 	}
 	for key, bad := range map[string]string{"window": "1", "min": "1.5", "jobs": "0", "context": "-1", "state": "everything"} {
 		err := validateConfig(fileSettings(nil, map[string]map[string]string{"ask": {key: bad}}))

@@ -247,3 +247,13 @@ never fires. `locate.Worktrees` compares both forms of the caller's directory. M
 session against a worktree still compares git's resolved path with the recorded `cwd`, so a
 session started through a symlinked path to an outside worktree is not reached by the rule;
 tests build their fixtures under a resolved temp directory for the same reason.
+
+## TypeSafe reads every turn a request carries as the subject
+
+**Jev does not treat earlier turns sent beside the one asked about as background.** The frame
+asks whether the question is true of "the turns shown", and an exchange sent under `before` is
+one of them, so a turn sent with the turn before it is answered yes for what that earlier turn
+did: a commit it ran or a correction it made lands on a turn where nothing happened. That is
+why `--context` defaults to 0 (PRODUCT.md, "Asking questions of turns"). Anything that adds
+history to a turn's request needs the same check: put a turn whose predecessor did the thing
+through the request with and without the history, and compare.
